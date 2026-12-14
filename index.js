@@ -476,6 +476,140 @@ app.delete("/vendor/menu-items/:id", verifyToken, verifyVendor, async (req, res)
   }
 });
 
+// ---------- Order APIs ----------
+// Turn "YYYY-MM-DD" (or an ISO string) into a Date at 00:00 UTC of that day
+const parseDeliveryDate = (value) => {
+  const match = /^(\d{4}-\d{2}-\d{2})/.exec(String(value || ""));
+  if (!match) return null;
+  const date = new Date(`${match[1]}T00:00:00.000Z`);
+  return Number.isNaN(date.getTime()) ? null : date;
+};
+
+const startOfTodayUTC = () => {
+  const now = new Date();
+  return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+};
+
+// Aggregation stages that attach a user's public info (customer or vendor) to an order
+const userLookupStages = (localField, as) => [
+  {
+    $lookup: {
+      from: "users",
+      localField,
+      foreignField: "_id",
+      as,
+      pipeline: [{ $project: { name: 1, email: 1, image: 1, businessName: 1, phone: 1 } }],
+    },
+  },
+  { $unwind: { path: `$${as}`, preserveNullAndEmptyArrays: true } },
+];
+
+// POST /orders -> customer places an order (no payment for food orders)
+app.post("/orders", verifyToken, verifyCustomer, async (req, res) => {
+  try {
+    const { itemId, deliveryDate, deliveryAddress, message } = req.body || {};
+
+    if (!isValidId(itemId)) return res.status(400).send({ message: "Invalid item id" });
+
+    const item = await menuItemsCollection.findOne({ _id: new ObjectId(itemId) });
+    if (!item) return res.status(404).send({ message: "Item not found" });
+    if (item.status !== "approved" || !item.isAvailable) {
+      return res.status(400).send({ message: "This item is not available for ordering" });
+    }
+
+    // customerId comes from the token, vendorId comes from the item (never from the body)
+    const customerId = req.user._id;
+    const vendorId = item.vendorId;
+    if (vendorId.equals(customerId)) {
+      return res.status(403).send({ message: "You cannot order your own item" });
+    }
+
+    const date = parseDeliveryDate(deliveryDate);
+    if (!date) return res.status(400).send({ message: "Please choose a valid delivery date" });
+    if (date < startOfTodayUTC()) {
+      return res.status(400).send({ message: "Delivery date cannot be in the past" });
+    }
+
+    const address = String(deliveryAddress || "").trim();
+    if (address.length < 5) {
+      return res.status(400).send({ message: "Please enter a full delivery address" });
+    }
+    const note = String(message || "").trim().slice(0, 500);
+
+    // Same customer + same item + same date while still pending/accepted = duplicate
+    const duplicate = await ordersCollection.findOne({
+      customerId,
+      itemId: item._id,
+      deliveryDate: date,
+      status: { $in: ["pending", "accepted"] },
+    });
+    if (duplicate) {
+      return res.status(409).send({ message: "You already have an active order for this item on that date" });
+    }
+
+    const now = new Date();
+    const order = {
+      itemId: item._id,
+      vendorId,
+      customerId,
+      item: { itemName: item.itemName, image: item.images?.[0] || "", price: item.price },
+      deliveryDate: date,
+      deliveryAddress: address,
+      message: note,
+      status: "pending",
+      statusHistory: [{ status: "pending", at: now }],
+      createdAt: now,
+    };
+
+    const result = await ordersCollection.insertOne(order);
+    res.status(201).send({ message: "Order placed successfully", insertedId: result.insertedId });
+  } catch (error) {
+    res.status(500).send({ message: "Failed to place order" });
+  }
+});
+
+// GET /customer/orders -> my orders with vendor info
+app.get("/customer/orders", verifyToken, verifyCustomer, async (req, res) => {
+  try {
+    const orders = await ordersCollection
+      .aggregate([
+        { $match: { customerId: req.user._id } },
+        { $sort: { createdAt: -1 } },
+        ...userLookupStages("vendorId", "vendor"),
+      ])
+      .toArray();
+    res.send(orders);
+  } catch (error) {
+    res.status(500).send({ message: "Failed to load your orders" });
+  }
+});
+
+// GET /orders/:id -> visible to the customer who placed it, its vendor, or an admin
+app.get("/orders/:id", verifyToken, async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!isValidId(id)) return res.status(400).send({ message: "Invalid order id" });
+
+    const [order] = await ordersCollection
+      .aggregate([
+        { $match: { _id: new ObjectId(id) } },
+        ...userLookupStages("vendorId", "vendor"),
+        ...userLookupStages("customerId", "customer"),
+      ])
+      .toArray();
+    if (!order) return res.status(404).send({ message: "Order not found" });
+
+    const userId = req.user._id;
+    const allowed =
+      req.user.role === "admin" || order.customerId.equals(userId) || order.vendorId.equals(userId);
+    if (!allowed) return res.status(403).send({ message: "You cannot view this order" });
+
+    res.send(order);
+  } catch (error) {
+    res.status(500).send({ message: "Failed to load order" });
+  }
+});
+
 // ---------- Start Server ----------
 // On Vercel the app is exported as a serverless function, so we only listen locally
 if (process.env.NODE_ENV !== "production") {
