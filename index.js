@@ -2,11 +2,16 @@ import express from "express";
 import cors from "cors";
 import { MongoClient, ObjectId, ServerApiVersion } from "mongodb";
 import { createRemoteJWKSet, jwtVerify } from "jose";
+import Stripe from "stripe";
 import "dotenv/config";
 
 const app = express();
 const port = process.env.PORT || 8000;
 const CLIENT_URL = process.env.CLIENT_URL || "http://localhost:3000";
+
+// ---------- Stripe ----------
+// Only created when a key exists, so the server still starts without Stripe configured
+const stripe = process.env.STRIPE_SECRET_KEY ? new Stripe(process.env.STRIPE_SECRET_KEY) : null;
 
 // ---------- MongoDB ----------
 // The client and the server use the SAME database:
@@ -823,6 +828,82 @@ app.get("/admin/transactions", verifyToken, verifyAdmin, async (req, res) => {
     res.send(transactions);
   } catch (error) {
     res.status(500).send({ message: "Failed to load transactions" });
+  }
+});
+
+// ---------- Vendor Subscription (Stripe) APIs ----------
+// POST /vendor/subscription/checkout -> returns a Stripe Checkout URL
+app.post("/vendor/subscription/checkout", verifyToken, verifyVendor, async (req, res) => {
+  try {
+    if (!stripe || !process.env.STRIPE_PREMIUM_PRICE_ID) {
+      return res.status(503).send({ message: "Payments are not configured yet" });
+    }
+    if (getEffectivePlan(req.user) === "premium") {
+      return res.status(400).send({ message: "You already have an active Premium plan" });
+    }
+
+    const vendorId = String(req.user._id); // from the verified token, never from the body
+    const session = await stripe.checkout.sessions.create({
+      mode: "subscription",
+      line_items: [{ price: process.env.STRIPE_PREMIUM_PRICE_ID, quantity: 1 }],
+      ...(req.user.stripeCustomerId
+        ? { customer: req.user.stripeCustomerId }
+        : { customer_email: req.user.email }),
+      client_reference_id: vendorId,
+      metadata: { vendorId, plan: "premium" },
+      subscription_data: { metadata: { vendorId, plan: "premium" } },
+      success_url: `${CLIENT_URL}/payment/success?session_id={CHECKOUT_SESSION_ID}`,
+      cancel_url: `${CLIENT_URL}/payment/cancel`,
+    });
+
+    res.send({ url: session.url });
+  } catch (error) {
+    console.error("Stripe checkout error:", error.message);
+    res.status(500).send({ message: "Could not start checkout. Please try again." });
+  }
+});
+
+// POST /vendor/subscription/cancel -> cancel my subscription at the end of the paid period
+app.post("/vendor/subscription/cancel", verifyToken, verifyVendor, async (req, res) => {
+  try {
+    if (!stripe) return res.status(503).send({ message: "Payments are not configured yet" });
+    if (!req.user.stripeSubscriptionId || getEffectivePlan(req.user) !== "premium") {
+      return res.status(400).send({ message: "You do not have an active Premium subscription" });
+    }
+
+    await stripe.subscriptions.update(req.user.stripeSubscriptionId, { cancel_at_period_end: true });
+    await usersCollection.updateOne(
+      { _id: req.user._id },
+      { $set: { subscriptionCancelAtPeriodEnd: true, updatedAt: new Date() } }
+    );
+    res.send({ message: "Your Premium plan will end at the end of the current period" });
+  } catch (error) {
+    console.error("Stripe cancel error:", error.message);
+    res.status(500).send({ message: "Could not cancel the subscription" });
+  }
+});
+
+// GET /payment/session/:sessionId -> display-only status for the success page
+app.get("/payment/session/:sessionId", verifyToken, async (req, res) => {
+  try {
+    if (!stripe) return res.status(503).send({ message: "Payments are not configured yet" });
+
+    const session = await stripe.checkout.sessions.retrieve(req.params.sessionId);
+    const ownerId = session.metadata?.vendorId || session.client_reference_id;
+    if (ownerId !== String(req.user._id)) {
+      return res.status(403).send({ message: "This payment does not belong to you" });
+    }
+
+    res.send({
+      status: session.status,
+      paymentStatus: session.payment_status,
+      amount: (session.amount_total || 0) / 100,
+      currency: session.currency,
+      plan: getEffectivePlan(req.user), // becomes "premium" only after the webhook runs
+      subscriptionExpiresAt: req.user.subscriptionExpiresAt || null,
+    });
+  } catch (error) {
+    res.status(404).send({ message: "Payment session not found" });
   }
 });
 
