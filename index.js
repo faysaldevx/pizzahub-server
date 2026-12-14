@@ -959,6 +959,137 @@ app.get("/payment/session/:sessionId", verifyToken, async (req, res) => {
   }
 });
 
+// ---------- Dashboard Statistics APIs ----------
+// Turn [{ _id: "pending", count: 2 }] into [{ status: "pending", count: 2 }, ...] with every status present
+const countByField = async (collection, match, field, allValues) => {
+  const rows = await collection
+    .aggregate([{ $match: match }, { $group: { _id: `$${field}`, count: { $sum: 1 } } }])
+    .toArray();
+  return allValues.map((value) => ({
+    name: value,
+    count: rows.find((row) => row._id === value)?.count || 0,
+  }));
+};
+
+const ORDER_STATUSES = ["pending", "accepted", "rejected", "cancelled"];
+const getCount = (list, name) => list.find((row) => row.name === name)?.count || 0;
+
+// GET /vendor/stats
+app.get("/vendor/stats", verifyToken, verifyVendor, async (req, res) => {
+  try {
+    const vendorId = req.user._id;
+    const [itemsByStatus, ordersByStatus, activeItems, availableApproved] = await Promise.all([
+      countByField(menuItemsCollection, { vendorId }, "status", ITEM_STATUSES),
+      countByField(ordersCollection, { vendorId }, "status", ORDER_STATUSES),
+      countActiveItems(vendorId),
+      menuItemsCollection.countDocuments({ vendorId, status: "approved", isAvailable: true }),
+    ]);
+
+    const plan = getEffectivePlan(req.user);
+    res.send({
+      totalItems: itemsByStatus.reduce((sum, row) => sum + row.count, 0),
+      activeItems, // pending/approved + available (what the free plan limit counts)
+      liveItems: availableApproved, // visible to customers right now
+      totalOrders: ordersByStatus.reduce((sum, row) => sum + row.count, 0),
+      pendingOrders: getCount(ordersByStatus, "pending"),
+      acceptedOrders: getCount(ordersByStatus, "accepted"),
+      plan,
+      subscriptionExpiresAt: req.user.subscriptionExpiresAt || null,
+      itemLimit: plan === "premium" ? null : FREE_PLAN_LIMIT,
+      itemsByStatus,
+      ordersByStatus,
+    });
+  } catch (error) {
+    res.status(500).send({ message: "Failed to load vendor stats" });
+  }
+});
+
+// GET /customer/stats
+app.get("/customer/stats", verifyToken, verifyCustomer, async (req, res) => {
+  try {
+    const ordersByStatus = await countByField(
+      ordersCollection,
+      { customerId: req.user._id },
+      "status",
+      ORDER_STATUSES
+    );
+    res.send({
+      totalOrders: ordersByStatus.reduce((sum, row) => sum + row.count, 0),
+      pendingOrders: getCount(ordersByStatus, "pending"),
+      acceptedOrders: getCount(ordersByStatus, "accepted"),
+      rejectedOrders: getCount(ordersByStatus, "rejected"),
+      cancelledOrders: getCount(ordersByStatus, "cancelled"),
+      favoritesCount: (req.user.favorites || []).length,
+      ordersByStatus,
+    });
+  } catch (error) {
+    res.status(500).send({ message: "Failed to load customer stats" });
+  }
+});
+
+// GET /admin/stats
+app.get("/admin/stats", verifyToken, verifyAdmin, async (req, res) => {
+  try {
+    // First day of the month, 5 months ago -> last 6 months of revenue
+    const now = new Date();
+    const sixMonthsAgo = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 5, 1));
+
+    const [usersByRole, itemsByStatus, itemsByCategory, totalTransactions, revenueRows, monthlyRows] =
+      await Promise.all([
+        countByField(usersCollection, {}, "role", ["customer", "vendor", "admin"]),
+        countByField(menuItemsCollection, {}, "status", ITEM_STATUSES),
+        countByField(menuItemsCollection, {}, "category", CATEGORIES),
+        transactionsCollection.countDocuments(),
+        transactionsCollection
+          .aggregate([{ $match: { status: "paid" } }, { $group: { _id: null, total: { $sum: "$amount" } } }])
+          .toArray(),
+        transactionsCollection
+          .aggregate([
+            { $match: { status: "paid", createdAt: { $gte: sixMonthsAgo } } },
+            {
+              $group: {
+                _id: { year: { $year: "$createdAt" }, month: { $month: "$createdAt" } },
+                revenue: { $sum: "$amount" },
+                count: { $sum: 1 },
+              },
+            },
+          ])
+          .toArray(),
+      ]);
+
+    // Build all 6 months so the chart has no gaps
+    const monthlyRevenue = [];
+    for (let i = 0; i < 6; i++) {
+      const date = new Date(Date.UTC(sixMonthsAgo.getUTCFullYear(), sixMonthsAgo.getUTCMonth() + i, 1));
+      const row = monthlyRows.find(
+        (r) => r._id.year === date.getUTCFullYear() && r._id.month === date.getUTCMonth() + 1
+      );
+      monthlyRevenue.push({
+        month: date.toLocaleString("en-US", { month: "short", timeZone: "UTC" }),
+        revenue: Math.round((row?.revenue || 0) * 100) / 100,
+        count: row?.count || 0,
+      });
+    }
+
+    res.send({
+      totalUsers: usersByRole.reduce((sum, row) => sum + row.count, 0),
+      totalVendors: getCount(usersByRole, "vendor"),
+      totalCustomers: getCount(usersByRole, "customer"),
+      totalMenuItems: itemsByStatus.reduce((sum, row) => sum + row.count, 0),
+      pendingItems: getCount(itemsByStatus, "pending"),
+      totalOrders: await ordersCollection.countDocuments(),
+      totalTransactions,
+      totalRevenue: Math.round((revenueRows[0]?.total || 0) * 100) / 100,
+      usersByRole,
+      itemsByStatus,
+      itemsByCategory,
+      monthlyRevenue,
+    });
+  } catch (error) {
+    res.status(500).send({ message: "Failed to load admin stats" });
+  }
+});
+
 // ---------- Stripe Webhook Handlers ----------
 // Newer Stripe API versions moved current_period_end from the subscription to its items
 const getPeriodEnd = (subscription) => {
