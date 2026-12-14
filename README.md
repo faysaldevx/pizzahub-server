@@ -6,8 +6,8 @@ Authentication itself (sign up, sign in, Google, sessions) lives in the Next.js 
 
 - **Live API:** `https://<your-server>.vercel.app` _(add after deploying)_
 - **Live site:** `https://<your-client>.vercel.app` _(add after deploying)_
-- **Client repo:** `https://github.com/<you>/pizzahub-client`
-- **Server repo:** `https://github.com/<you>/pizzahub-server`
+- **Client repo:** https://github.com/faysaldevx/pizzahub-client
+- **Server repo:** https://github.com/faysaldevx/pizzahub-server
 
 ## Tech stack
 
@@ -204,6 +204,8 @@ Request
 | `invoice.payment_failed` | Insert a `failed` transaction |
 | `customer.subscription.deleted` | Back to `free`, `subscriptionExpiresAt: null` |
 | `checkout.session.expired` | Insert an `expired` transaction |
+
+**Without the webhook:** `GET /payment/session/:id` (success page) and `POST /vendor/subscription/sync` ("Check payment" button) retrieve the checkout from Stripe and, if it is `complete` + `paid`, run the same idempotent `handleCheckoutCompleted`. A cancelled subscription never re-activates Premium.
 
 A Premium plan whose `subscriptionExpiresAt` is in the past is always treated as **free** (`getEffectivePlan`).
 
