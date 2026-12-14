@@ -63,6 +63,58 @@ const createIndexes = async () => {
 
 // ---------- Middlewares ----------
 app.use(cors({ origin: [CLIENT_URL], credentials: true }));
+
+// ---------- Stripe Webhook ----------
+// MUST be declared BEFORE express.json(): Stripe needs the raw body to verify the signature.
+// Premium is activated ONLY here (never from the success page redirect).
+app.post("/stripe/webhook", express.raw({ type: "application/json" }), async (req, res) => {
+  if (!stripe || !process.env.STRIPE_WEBHOOK_SECRET) {
+    return res.status(503).send({ message: "Stripe webhook is not configured" });
+  }
+
+  let event;
+  try {
+    event = stripe.webhooks.constructEvent(
+      req.body,
+      req.headers["stripe-signature"],
+      process.env.STRIPE_WEBHOOK_SECRET
+    );
+  } catch (error) {
+    console.error("Webhook signature verification failed:", error.message);
+    return res.status(400).send({ message: "Invalid webhook signature" });
+  }
+
+  try {
+    await connectDB();
+
+    switch (event.type) {
+      case "checkout.session.completed":
+        await handleCheckoutCompleted(event.data.object);
+        break;
+      case "checkout.session.expired":
+        await handleCheckoutExpired(event.data.object);
+        break;
+      case "invoice.paid":
+        await handleInvoicePaid(event.data.object);
+        break;
+      case "invoice.payment_failed":
+        await handleInvoiceFailed(event.data.object);
+        break;
+      case "customer.subscription.deleted":
+        await handleSubscriptionDeleted(event.data.object);
+        break;
+      default:
+        break; // ignore other events
+    }
+
+    res.status(200).send({ received: true });
+  } catch (error) {
+    // 500 makes Stripe retry the event later, so a premium activation is never lost
+    console.error(`Webhook handler error (${event.type}):`, error.message);
+    res.status(500).send({ message: "Webhook handler failed" });
+  }
+});
+
 app.use(express.json());
 
 // Make sure the database is connected before any route runs
@@ -906,6 +958,175 @@ app.get("/payment/session/:sessionId", verifyToken, async (req, res) => {
     res.status(404).send({ message: "Payment session not found" });
   }
 });
+
+// ---------- Stripe Webhook Handlers ----------
+// Newer Stripe API versions moved current_period_end from the subscription to its items
+const getPeriodEnd = (subscription) => {
+  const seconds =
+    subscription.current_period_end || subscription.items?.data?.[0]?.current_period_end;
+  return seconds ? new Date(seconds * 1000) : null;
+};
+
+// Newer API versions moved invoice.subscription to invoice.parent.subscription_details
+const getInvoiceSubscriptionId = (invoice) => {
+  const sub = invoice.subscription || invoice.parent?.subscription_details?.subscription;
+  return typeof sub === "string" ? sub : sub?.id || null;
+};
+
+// Find the vendor for a subscription (stored id first, then the metadata we set at checkout)
+const findVendorForSubscription = async (subscriptionId, metadataVendorId) => {
+  let user = subscriptionId ? await usersCollection.findOne({ stripeSubscriptionId: subscriptionId }) : null;
+  if (!user && isValidId(metadataVendorId)) {
+    user = await usersCollection.findOne({ _id: new ObjectId(metadataVendorId) });
+  }
+  return user;
+};
+
+const isDuplicateKeyError = (error) => error?.code === 11000;
+
+const handleCheckoutCompleted = async (session) => {
+  if (session.mode !== "subscription" || session.payment_status !== "paid") return;
+
+  const vendorId = session.metadata?.vendorId || session.client_reference_id;
+  if (!isValidId(vendorId)) return;
+
+  // Idempotent: Stripe may send the same event more than once
+  const existing = await transactionsCollection.findOne({ stripeSessionId: session.id });
+  if (existing) return;
+
+  const subscriptionId =
+    typeof session.subscription === "string" ? session.subscription : session.subscription?.id;
+  const subscription = await stripe.subscriptions.retrieve(subscriptionId);
+  const expiresAt = getPeriodEnd(subscription);
+
+  try {
+    await transactionsCollection.insertOne({
+      vendorId: new ObjectId(vendorId),
+      plan: "premium",
+      amount: (session.amount_total || 0) / 100,
+      currency: session.currency || "usd",
+      stripeSessionId: session.id,
+      stripeSubscriptionId: subscriptionId,
+      status: "paid",
+      createdAt: new Date(),
+    });
+  } catch (error) {
+    if (isDuplicateKeyError(error)) return; // already processed by a parallel delivery
+    throw error;
+  }
+
+  await usersCollection.updateOne(
+    { _id: new ObjectId(vendorId) },
+    {
+      $set: {
+        subscriptionPlan: "premium",
+        subscriptionExpiresAt: expiresAt,
+        subscriptionCancelAtPeriodEnd: false,
+        stripeCustomerId: typeof session.customer === "string" ? session.customer : session.customer?.id,
+        stripeSubscriptionId: subscriptionId,
+        updatedAt: new Date(),
+      },
+    }
+  );
+};
+
+const handleCheckoutExpired = async (session) => {
+  const vendorId = session.metadata?.vendorId || session.client_reference_id;
+  if (session.mode !== "subscription" || !isValidId(vendorId)) return;
+  try {
+    await transactionsCollection.insertOne({
+      vendorId: new ObjectId(vendorId),
+      plan: "premium",
+      amount: (session.amount_total || 0) / 100,
+      currency: session.currency || "usd",
+      stripeSessionId: session.id,
+      stripeSubscriptionId: null,
+      status: "expired",
+      createdAt: new Date(),
+    });
+  } catch (error) {
+    if (!isDuplicateKeyError(error)) throw error;
+  }
+};
+
+// Renewals: extend the expiry date (the first invoice is already handled by checkout)
+const handleInvoicePaid = async (invoice) => {
+  const subscriptionId = getInvoiceSubscriptionId(invoice);
+  if (!subscriptionId) return;
+
+  const subscription = await stripe.subscriptions.retrieve(subscriptionId);
+  const user = await findVendorForSubscription(subscriptionId, subscription.metadata?.vendorId);
+  if (!user) return;
+
+  await usersCollection.updateOne(
+    { _id: user._id },
+    {
+      $set: {
+        subscriptionPlan: "premium",
+        subscriptionExpiresAt: getPeriodEnd(subscription),
+        stripeSubscriptionId: subscriptionId,
+        updatedAt: new Date(),
+      },
+    }
+  );
+
+  // Record renewal payments (not the first one, which checkout already recorded)
+  if (invoice.billing_reason === "subscription_cycle") {
+    const exists = await transactionsCollection.findOne({ stripeInvoiceId: invoice.id });
+    if (!exists) {
+      await transactionsCollection.insertOne({
+        vendorId: user._id,
+        plan: "premium",
+        amount: (invoice.amount_paid || 0) / 100,
+        currency: invoice.currency || "usd",
+        stripeInvoiceId: invoice.id,
+        stripeSubscriptionId: subscriptionId,
+        status: "paid",
+        createdAt: new Date(),
+      });
+    }
+  }
+};
+
+const handleInvoiceFailed = async (invoice) => {
+  const subscriptionId = getInvoiceSubscriptionId(invoice);
+  const user = await findVendorForSubscription(
+    subscriptionId,
+    invoice.parent?.subscription_details?.metadata?.vendorId
+  );
+  if (!user) return;
+
+  const exists = await transactionsCollection.findOne({ stripeInvoiceId: invoice.id, status: "failed" });
+  if (exists) return;
+
+  await transactionsCollection.insertOne({
+    vendorId: user._id,
+    plan: "premium",
+    amount: (invoice.amount_due || 0) / 100,
+    currency: invoice.currency || "usd",
+    stripeInvoiceId: invoice.id,
+    stripeSubscriptionId: subscriptionId,
+    status: "failed",
+    createdAt: new Date(),
+  });
+};
+
+const handleSubscriptionDeleted = async (subscription) => {
+  const user = await findVendorForSubscription(subscription.id, subscription.metadata?.vendorId);
+  if (!user) return;
+
+  await usersCollection.updateOne(
+    { _id: user._id },
+    {
+      $set: {
+        subscriptionPlan: "free",
+        subscriptionExpiresAt: null,
+        subscriptionCancelAtPeriodEnd: false,
+        updatedAt: new Date(),
+      },
+    }
+  );
+};
 
 // ---------- Start Server ----------
 // On Vercel the app is exported as a serverless function, so we only listen locally
