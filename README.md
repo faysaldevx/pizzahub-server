@@ -102,6 +102,15 @@ stripe listen --forward-to localhost:8000/stripe/webhook
 
 Test card: **4242 4242 4242 4242**, any future expiry date, any CVC, any ZIP.
 
+### Smoke test (both apps running)
+
+```bash
+npm run smoke-test               # 37 checks: sign up rules, 401/403, free limit, moderation, orders, Stripe checkout, block/unblock
+npm run smoke-test -- --cleanup  # deletes ONLY the smoke.*@pizzahub.test users and their items, orders, sessions
+```
+
+Use `SMOKE_CLIENT_URL` / `SMOKE_SERVER_URL` to point it at other URLs (for example the deployed apps).
+
 ## Challenge implementation notes
 
 ### 1. Advanced search + sort (`GET /menu-items`)
