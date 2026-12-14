@@ -113,12 +113,30 @@ const verifyToken = async (req, res, next) => {
       return res.status(401).send({ message: "Unauthorized: user not found" });
     }
 
+    // Blocked users cannot use any protected API
+    if (user.isBlocked === true) {
+      return res.status(403).send({ message: "Your account is blocked", blocked: true });
+    }
+
     req.user = user; // the database user, never the token alone
     next();
   } catch (error) {
     res.status(500).send({ message: "Failed to verify user" });
   }
 };
+
+// ---------- Role Middlewares ----------
+// Always use AFTER verifyToken. Each one returns 403 if the role is wrong.
+const verifyRole = (role) => (req, res, next) => {
+  if (req.user?.role !== role) {
+    return res.status(403).send({ message: `Forbidden: ${role} access only` });
+  }
+  next();
+};
+
+const verifyAdmin = verifyRole("admin");
+const verifyVendor = verifyRole("vendor");
+const verifyCustomer = verifyRole("customer");
 
 // ---------- Health Check ----------
 app.get("/", (req, res) => {
