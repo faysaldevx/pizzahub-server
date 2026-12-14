@@ -610,6 +610,74 @@ app.get("/orders/:id", verifyToken, async (req, res) => {
   }
 });
 
+// GET /vendor/orders -> orders for my items, with customer info
+app.get("/vendor/orders", verifyToken, verifyVendor, async (req, res) => {
+  try {
+    const orders = await ordersCollection
+      .aggregate([
+        { $match: { vendorId: req.user._id } },
+        { $sort: { createdAt: -1 } },
+        ...userLookupStages("customerId", "customer"),
+      ])
+      .toArray();
+    res.send(orders);
+  } catch (error) {
+    res.status(500).send({ message: "Failed to load orders" });
+  }
+});
+
+// PATCH /vendor/orders/:id -> accept or reject (only once, only while pending)
+app.patch("/vendor/orders/:id", verifyToken, verifyVendor, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { status } = req.body || {};
+    if (!isValidId(id)) return res.status(400).send({ message: "Invalid order id" });
+    if (!["accepted", "rejected"].includes(status)) {
+      return res.status(400).send({ message: "Status must be accepted or rejected" });
+    }
+
+    // Atomic: the filter includes status "pending", so this can only succeed one time
+    const result = await ordersCollection.updateOne(
+      { _id: new ObjectId(id), vendorId: req.user._id, status: "pending" },
+      { $set: { status, updatedAt: new Date() }, $push: { statusHistory: { status, at: new Date() } } }
+    );
+
+    if (result.matchedCount === 0) {
+      const order = await ordersCollection.findOne({ _id: new ObjectId(id), vendorId: req.user._id });
+      if (!order) return res.status(404).send({ message: "Order not found" });
+      return res.status(400).send({ message: `This order is already ${order.status}` });
+    }
+    res.send({ message: `Order ${status}` });
+  } catch (error) {
+    res.status(500).send({ message: "Failed to update order" });
+  }
+});
+
+// PATCH /customer/orders/:id/cancel -> customer cancels their own pending order
+app.patch("/customer/orders/:id/cancel", verifyToken, verifyCustomer, async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!isValidId(id)) return res.status(400).send({ message: "Invalid order id" });
+
+    const result = await ordersCollection.updateOne(
+      { _id: new ObjectId(id), customerId: req.user._id, status: "pending" },
+      {
+        $set: { status: "cancelled", updatedAt: new Date() },
+        $push: { statusHistory: { status: "cancelled", at: new Date() } },
+      }
+    );
+
+    if (result.matchedCount === 0) {
+      const order = await ordersCollection.findOne({ _id: new ObjectId(id), customerId: req.user._id });
+      if (!order) return res.status(404).send({ message: "Order not found" });
+      return res.status(400).send({ message: `Only pending orders can be cancelled. This order is ${order.status}.` });
+    }
+    res.send({ message: "Order cancelled" });
+  } catch (error) {
+    res.status(500).send({ message: "Failed to cancel order" });
+  }
+});
+
 // ---------- Start Server ----------
 // On Vercel the app is exported as a serverless function, so we only listen locally
 if (process.env.NODE_ENV !== "production") {
