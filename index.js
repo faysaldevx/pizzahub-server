@@ -678,6 +678,85 @@ app.patch("/customer/orders/:id/cancel", verifyToken, verifyCustomer, async (req
   }
 });
 
+// ---------- Admin: User Management APIs ----------
+// GET /admin/users?search=&role=
+app.get("/admin/users", verifyToken, verifyAdmin, async (req, res) => {
+  try {
+    const { search = "", role = "" } = req.query;
+    const query = {};
+    if (search.trim()) {
+      const regex = { $regex: escapeRegex(search.trim()), $options: "i" };
+      query.$or = [{ name: regex }, { email: regex }];
+    }
+    if (["admin", "vendor", "customer"].includes(role)) query.role = role;
+
+    const users = await usersCollection.find(query).sort({ createdAt: -1 }).toArray();
+    res.send(users.map((user) => ({ ...user, effectivePlan: getEffectivePlan(user) })));
+  } catch (error) {
+    res.status(500).send({ message: "Failed to load users" });
+  }
+});
+
+// GET /admin/users/:id -> one user + a few numbers about them
+app.get("/admin/users/:id", verifyToken, verifyAdmin, async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!isValidId(id)) return res.status(400).send({ message: "Invalid user id" });
+
+    const user = await usersCollection.findOne({ _id: new ObjectId(id) });
+    if (!user) return res.status(404).send({ message: "User not found" });
+
+    const [menuItemCount, vendorOrderCount, customerOrderCount] = await Promise.all([
+      menuItemsCollection.countDocuments({ vendorId: user._id }),
+      ordersCollection.countDocuments({ vendorId: user._id }),
+      ordersCollection.countDocuments({ customerId: user._id }),
+    ]);
+
+    res.send({
+      ...user,
+      effectivePlan: getEffectivePlan(user),
+      stats: { menuItemCount, vendorOrderCount, customerOrderCount },
+    });
+  } catch (error) {
+    res.status(500).send({ message: "Failed to load user" });
+  }
+});
+
+// PATCH /admin/users/:id/block -> { isBlocked: true | false }
+app.patch("/admin/users/:id/block", verifyToken, verifyAdmin, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { isBlocked } = req.body || {};
+    if (!isValidId(id)) return res.status(400).send({ message: "Invalid user id" });
+    if (typeof isBlocked !== "boolean") {
+      return res.status(400).send({ message: "isBlocked must be true or false" });
+    }
+
+    const target = await usersCollection.findOne({ _id: new ObjectId(id) });
+    if (!target) return res.status(404).send({ message: "User not found" });
+    if (target._id.equals(req.user._id)) {
+      return res.status(403).send({ message: "You cannot block yourself" });
+    }
+    if (target.role === "admin") {
+      return res.status(403).send({ message: "Admins cannot be blocked" });
+    }
+
+    await usersCollection.updateOne(
+      { _id: target._id },
+      { $set: { isBlocked, updatedAt: new Date() } }
+    );
+
+    // Log the user out everywhere right away by removing their Better Auth sessions
+    if (isBlocked) {
+      await sessionsCollection.deleteMany({ userId: { $in: [target._id, String(target._id)] } });
+    }
+
+    res.send({ message: isBlocked ? "User blocked" : "User unblocked" });
+  } catch (error) {
+    res.status(500).send({ message: "Failed to update user" });
+  }
+});
+
 // ---------- Start Server ----------
 // On Vercel the app is exported as a serverless function, so we only listen locally
 if (process.env.NODE_ENV !== "production") {
