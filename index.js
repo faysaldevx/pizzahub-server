@@ -1384,6 +1384,21 @@ const handleSubscriptionDeleted = async (subscription) => {
   );
 };
 
+// ---------- 404 + Error Handlers (must be last) ----------
+app.use((req, res) => {
+  res.status(404).send({ message: `Route not found: ${req.method} ${req.originalUrl}` });
+});
+
+// eslint-disable-next-line no-unused-vars
+app.use((error, req, res, next) => {
+  // Broken JSON in the request body
+  if (error.type === "entity.parse.failed") {
+    return res.status(400).send({ message: "Invalid JSON body" });
+  }
+  console.error("Unhandled error:", error);
+  res.status(error.status || 500).send({ message: "Something went wrong on the server" });
+});
+
 // ---------- Start Server ----------
 // On Vercel the app is exported as a serverless function, so we only listen locally
 if (process.env.NODE_ENV !== "production") {
