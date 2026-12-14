@@ -810,6 +810,56 @@ app.patch("/customer/orders/:id/cancel", verifyToken, verifyCustomer, async (req
   }
 });
 
+// ---------- Customer Favorites APIs (stored as an array on the user document) ----------
+// GET /customer/favorites -> my favorite items (only ones still approved + available)
+app.get("/customer/favorites", verifyToken, verifyCustomer, async (req, res) => {
+  try {
+    const ids = req.user.favorites || [];
+    const items = await menuItemsCollection
+      .aggregate([
+        { $match: { _id: { $in: ids }, status: "approved", isAvailable: true } },
+        ...vendorLookupStages(),
+      ])
+      .toArray();
+    res.send({ ids: ids.map(String), items });
+  } catch (error) {
+    res.status(500).send({ message: "Failed to load favorites" });
+  }
+});
+
+// POST /customer/favorites/:itemId
+app.post("/customer/favorites/:itemId", verifyToken, verifyCustomer, async (req, res) => {
+  try {
+    const { itemId } = req.params;
+    if (!isValidId(itemId)) return res.status(400).send({ message: "Invalid item id" });
+
+    const item = await menuItemsCollection.findOne({
+      _id: new ObjectId(itemId),
+      status: "approved",
+      isAvailable: true,
+    });
+    if (!item) return res.status(404).send({ message: "Item not found" });
+
+    await usersCollection.updateOne({ _id: req.user._id }, { $addToSet: { favorites: item._id } });
+    res.send({ message: "Added to favorites" });
+  } catch (error) {
+    res.status(500).send({ message: "Failed to add favorite" });
+  }
+});
+
+// DELETE /customer/favorites/:itemId
+app.delete("/customer/favorites/:itemId", verifyToken, verifyCustomer, async (req, res) => {
+  try {
+    const { itemId } = req.params;
+    if (!isValidId(itemId)) return res.status(400).send({ message: "Invalid item id" });
+
+    await usersCollection.updateOne({ _id: req.user._id }, { $pull: { favorites: new ObjectId(itemId) } });
+    res.send({ message: "Removed from favorites" });
+  } catch (error) {
+    res.status(500).send({ message: "Failed to remove favorite" });
+  }
+});
+
 // ---------- Admin: User Management APIs ----------
 // GET /admin/users?search=&role=
 app.get("/admin/users", verifyToken, verifyAdmin, async (req, res) => {
