@@ -298,6 +298,184 @@ app.get("/menu-items/:id", verifyToken, async (req, res) => {
   }
 });
 
+// ---------- Vendor Menu Item APIs ----------
+const FREE_PLAN_LIMIT = 3;
+
+// Validate menu item fields. partial = true for PATCH (only check fields that were sent)
+const validateMenuItem = (body, partial = false) => {
+  const data = {};
+  const has = (key) => body[key] !== undefined;
+
+  if (!partial || has("itemName")) {
+    const itemName = String(body.itemName || "").trim();
+    if (itemName.length < 2 || itemName.length > 80) return { error: "Item name must be 2-80 characters" };
+    data.itemName = itemName;
+  }
+  if (!partial || has("category")) {
+    if (!CATEGORIES.includes(body.category)) return { error: "Please choose a valid category" };
+    data.category = body.category;
+  }
+  if (!partial || has("description")) {
+    const description = String(body.description || "").trim();
+    if (description.length < 10 || description.length > 1000) {
+      return { error: "Description must be 10-1000 characters" };
+    }
+    data.description = description;
+  }
+  if (!partial || has("price")) {
+    const price = Number(body.price);
+    if (!Number.isFinite(price) || price <= 0 || price > 100000) {
+      return { error: "Price must be a number greater than 0" };
+    }
+    data.price = Math.round(price * 100) / 100;
+  }
+  if (!partial || has("location")) {
+    const location = String(body.location || "").trim();
+    if (location.length < 2 || location.length > 80) return { error: "Location is required" };
+    data.location = location;
+  }
+  if (!partial || has("images")) {
+    const images = Array.isArray(body.images)
+      ? body.images.filter((url) => typeof url === "string" && /^https?:\/\//.test(url)).slice(0, 6)
+      : [];
+    if (images.length < 1) return { error: "At least one image is required" };
+    data.images = images;
+  }
+  return { data };
+};
+
+// An item uses one of the free plan's "active" slots when it is pending/approved and available
+const usesActiveSlot = (item) => ["pending", "approved"].includes(item.status) && item.isAvailable === true;
+
+const countActiveItems = (vendorId, excludeId = null) => {
+  const query = { vendorId, status: { $in: ["pending", "approved"] }, isAvailable: true };
+  if (excludeId) query._id = { $ne: excludeId };
+  return menuItemsCollection.countDocuments(query);
+};
+
+const freeLimitReached = async (user, excludeId = null) => {
+  if (getEffectivePlan(user) === "premium") return false;
+  const activeCount = await countActiveItems(user._id, excludeId);
+  return activeCount >= FREE_PLAN_LIMIT;
+};
+
+const FREE_LIMIT_MESSAGE = "Free plan allows 3 active items. Upgrade to Premium.";
+
+// GET /vendor/menu-items -> only my own items
+app.get("/vendor/menu-items", verifyToken, verifyVendor, async (req, res) => {
+  try {
+    const items = await menuItemsCollection
+      .find({ vendorId: req.user._id })
+      .sort({ createdAt: -1 })
+      .toArray();
+    res.send(items);
+  } catch (error) {
+    res.status(500).send({ message: "Failed to load your menu items" });
+  }
+});
+
+// POST /vendor/menu-items -> create a new item (always starts as "pending")
+app.post("/vendor/menu-items", verifyToken, verifyVendor, async (req, res) => {
+  try {
+    const { data, error } = validateMenuItem(req.body || {});
+    if (error) return res.status(400).send({ message: error });
+
+    if (await freeLimitReached(req.user)) {
+      return res.status(403).send({ message: FREE_LIMIT_MESSAGE, limitReached: true });
+    }
+
+    const now = new Date();
+    const newItem = {
+      ...data,
+      vendorId: req.user._id, // from the verified token, never from the body
+      vendor: {
+        name: req.user.name,
+        businessName: req.user.businessName || "",
+        image: req.user.image || "",
+      },
+      status: "pending",
+      isAvailable: true,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const result = await menuItemsCollection.insertOne(newItem);
+    res.status(201).send({ message: "Item submitted for admin approval", insertedId: result.insertedId });
+  } catch (error) {
+    res.status(500).send({ message: "Failed to create menu item" });
+  }
+});
+
+// PATCH /vendor/menu-items/:id -> edit my item or toggle availability
+app.patch("/vendor/menu-items/:id", verifyToken, verifyVendor, async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!isValidId(id)) return res.status(400).send({ message: "Invalid item id" });
+
+    const item = await menuItemsCollection.findOne({ _id: new ObjectId(id) });
+    if (!item) return res.status(404).send({ message: "Item not found" });
+    if (!item.vendorId.equals(req.user._id)) {
+      return res.status(403).send({ message: "You can only edit your own items" });
+    }
+
+    const body = req.body || {};
+    // Whitelist: only these content fields can be edited
+    const contentFields = ["itemName", "category", "description", "price", "location", "images"];
+    const { data, error } = validateMenuItem(
+      Object.fromEntries(contentFields.filter((f) => body[f] !== undefined).map((f) => [f, body[f]])),
+      true
+    );
+    if (error) return res.status(400).send({ message: error });
+
+    const updates = { ...data };
+    if (body.isAvailable !== undefined) {
+      if (typeof body.isAvailable !== "boolean") {
+        return res.status(400).send({ message: "isAvailable must be true or false" });
+      }
+      updates.isAvailable = body.isAvailable;
+    }
+    if (Object.keys(updates).length === 0) {
+      return res.status(400).send({ message: "Nothing to update" });
+    }
+
+    // Editing a rejected item sends it back to the admin for review
+    if (Object.keys(data).length > 0 && item.status === "rejected") {
+      updates.status = "pending";
+    }
+
+    // If this change makes the item use an active slot, re-check the free plan limit
+    const after = { ...item, ...updates };
+    if (!usesActiveSlot(item) && usesActiveSlot(after) && (await freeLimitReached(req.user, item._id))) {
+      return res.status(403).send({ message: FREE_LIMIT_MESSAGE, limitReached: true });
+    }
+
+    updates.updatedAt = new Date();
+    await menuItemsCollection.updateOne(
+      { _id: item._id, vendorId: req.user._id },
+      { $set: updates }
+    );
+    res.send({ message: "Item updated", status: after.status });
+  } catch (error) {
+    res.status(500).send({ message: "Failed to update menu item" });
+  }
+});
+
+// DELETE /vendor/menu-items/:id -> delete my item
+app.delete("/vendor/menu-items/:id", verifyToken, verifyVendor, async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!isValidId(id)) return res.status(400).send({ message: "Invalid item id" });
+
+    const result = await menuItemsCollection.deleteOne({ _id: new ObjectId(id), vendorId: req.user._id });
+    if (result.deletedCount === 0) {
+      return res.status(404).send({ message: "Item not found or not yours" });
+    }
+    res.send({ message: "Item deleted" });
+  } catch (error) {
+    res.status(500).send({ message: "Failed to delete menu item" });
+  }
+});
+
 // ---------- Start Server ----------
 // On Vercel the app is exported as a serverless function, so we only listen locally
 if (process.env.NODE_ENV !== "production") {
