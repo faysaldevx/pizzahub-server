@@ -1,6 +1,7 @@
 import express from "express";
 import cors from "cors";
 import { MongoClient, ObjectId, ServerApiVersion } from "mongodb";
+import { createRemoteJWKSet, jwtVerify } from "jose";
 import "dotenv/config";
 
 const app = express();
@@ -69,6 +70,55 @@ app.use(async (req, res, next) => {
     res.status(500).send({ message: "Database connection failed" });
   }
 });
+
+// ---------- Helpers ----------
+// Check if a string is a valid MongoDB ObjectId
+const isValidId = (id) => typeof id === "string" && ObjectId.isValid(id) && String(new ObjectId(id)) === id;
+
+// ---------- JWT Verification ----------
+// Better Auth (client) signs the JWT and publishes its public keys at /api/auth/jwks.
+// createRemoteJWKSet caches the keys, so we create it ONCE (not on every request).
+const JWKS = createRemoteJWKSet(new URL(`${CLIENT_URL}/api/auth/jwks`));
+
+// verifyToken:
+// 1. reads "Authorization: Bearer <token>"
+// 2. verifies the signature + expiry with the JWKS (401 if missing/invalid/expired)
+// 3. loads the REAL user from the database (role/blocked may have changed since login)
+const verifyToken = async (req, res, next) => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith("Bearer ")) {
+    return res.status(401).send({ message: "Unauthorized: no token provided" });
+  }
+
+  const token = authHeader.split(" ")[1];
+  let payload;
+  try {
+    const result = await jwtVerify(token, JWKS, {
+      issuer: CLIENT_URL,
+      audience: CLIENT_URL,
+    });
+    payload = result.payload;
+  } catch (error) {
+    return res.status(401).send({ message: "Unauthorized: invalid or expired token" });
+  }
+
+  try {
+    const userId = payload.sub || payload.id;
+    if (!isValidId(userId)) {
+      return res.status(401).send({ message: "Unauthorized: invalid token subject" });
+    }
+
+    const user = await usersCollection.findOne({ _id: new ObjectId(userId) });
+    if (!user) {
+      return res.status(401).send({ message: "Unauthorized: user not found" });
+    }
+
+    req.user = user; // the database user, never the token alone
+    next();
+  } catch (error) {
+    res.status(500).send({ message: "Failed to verify user" });
+  }
+};
 
 // ---------- Health Check ----------
 app.get("/", (req, res) => {
