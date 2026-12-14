@@ -7,7 +7,14 @@ import "dotenv/config";
 
 const app = express();
 const port = process.env.PORT || 8000;
-const CLIENT_URL = process.env.CLIENT_URL || "http://localhost:3000";
+// Required settings. Fail fast with a clear message instead of silently using a wrong default.
+const REQUIRED_ENV = ["MONGODB_URI", "CLIENT_URL"];
+const missingEnv = REQUIRED_ENV.filter((name) => !process.env[name]);
+if (missingEnv.length) {
+  throw new Error(`Missing environment variables: ${missingEnv.join(", ")} (see .env.example)`);
+}
+// No trailing slash, so `${CLIENT_URL}/api/auth/jwks` and the JWT issuer always match
+const CLIENT_URL = process.env.CLIENT_URL.replace(/\/+$/, "");
 
 // ---------- Stripe ----------
 // Only created when a key exists, so the server still starts without Stripe configured
@@ -16,7 +23,7 @@ const stripe = process.env.STRIPE_SECRET_KEY ? new Stripe(process.env.STRIPE_SEC
 // ---------- MongoDB ----------
 // The client and the server use the SAME database:
 // Better Auth (in the Next.js client) writes users, this server reads them.
-const client = new MongoClient(process.env.MONGODB_URI || "mongodb://127.0.0.1:27017", {
+const client = new MongoClient(process.env.MONGODB_URI, {
   serverApi: {
     version: ServerApiVersion.v1,
     strict: false,
