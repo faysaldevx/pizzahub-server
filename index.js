@@ -71,9 +71,65 @@ app.use(async (req, res, next) => {
   }
 });
 
+// ---------- Constants ----------
+const CATEGORIES = [
+  "Classic Pizzas",
+  "Vegetarian Pizzas",
+  "Meat Lovers",
+  "Specialty / Gourmet Pizzas",
+  "Sides & Appetizers",
+  "Beverages & Desserts",
+];
+
 // ---------- Helpers ----------
 // Check if a string is a valid MongoDB ObjectId
-const isValidId = (id) => typeof id === "string" && ObjectId.isValid(id) && String(new ObjectId(id)) === id;
+const isValidId = (id) =>
+  typeof id === "string" && ObjectId.isValid(id) && String(new ObjectId(id)) === id;
+
+// Escape user input before using it inside a RegExp
+const escapeRegex = (text = "") => String(text).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+// "premium" only counts while it has not expired
+const getEffectivePlan = (user) => {
+  if (
+    user?.subscriptionPlan === "premium" &&
+    user.subscriptionExpiresAt &&
+    new Date(user.subscriptionExpiresAt) > new Date()
+  ) {
+    return "premium";
+  }
+  return "free";
+};
+
+// Aggregation stages that attach fresh vendor info (+ isPremium) to menu items
+const vendorLookupStages = () => [
+  {
+    $lookup: {
+      from: "users",
+      localField: "vendorId",
+      foreignField: "_id",
+      as: "vendorDoc",
+    },
+  },
+  { $unwind: { path: "$vendorDoc", preserveNullAndEmptyArrays: true } },
+  {
+    $addFields: {
+      vendor: {
+        _id: "$vendorId",
+        name: { $ifNull: ["$vendorDoc.name", "$vendor.name"] },
+        businessName: { $ifNull: ["$vendorDoc.businessName", "$vendor.businessName"] },
+        image: { $ifNull: ["$vendorDoc.image", "$vendor.image"] },
+        isPremium: {
+          $and: [
+            { $eq: ["$vendorDoc.subscriptionPlan", "premium"] },
+            { $gt: ["$vendorDoc.subscriptionExpiresAt", new Date()] },
+          ],
+        },
+      },
+    },
+  },
+  { $project: { vendorDoc: 0 } },
+];
 
 // ---------- JWT Verification ----------
 // Better Auth (client) signs the JWT and publishes its public keys at /api/auth/jwks.
@@ -141,6 +197,105 @@ const verifyCustomer = verifyRole("customer");
 // ---------- Health Check ----------
 app.get("/", (req, res) => {
   res.send({ message: "PizzaHub server is running 🍕" });
+});
+
+// ---------- Public Menu Item APIs ----------
+// GET /menu-items?search=&category=&location=&sort=price_asc|price_desc|newest&page=1&limit=9
+app.get("/menu-items", async (req, res) => {
+  try {
+    const { search = "", category = "", location = "", sort = "newest" } = req.query;
+    const page = Math.max(parseInt(req.query.page) || 1, 1);
+    const limit = Math.min(Math.max(parseInt(req.query.limit) || 9, 1), 50);
+
+    // Customers only ever see approved + available items
+    const query = { status: "approved", isAvailable: true };
+    if (search.trim()) {
+      query.itemName = { $regex: escapeRegex(search.trim()), $options: "i" };
+    }
+    if (category && CATEGORIES.includes(category)) query.category = category;
+    if (location.trim()) {
+      query.location = { $regex: `^${escapeRegex(location.trim())}$`, $options: "i" };
+    }
+
+    let sortStage = { "vendor.isPremium": -1, createdAt: -1, _id: -1 }; // newest (premium featured first)
+    if (sort === "price_asc") sortStage = { price: 1, _id: 1 };
+    if (sort === "price_desc") sortStage = { price: -1, _id: 1 };
+
+    const total = await menuItemsCollection.countDocuments(query);
+    const items = await menuItemsCollection
+      .aggregate([
+        { $match: query },
+        ...vendorLookupStages(),
+        { $sort: sortStage },
+        { $skip: (page - 1) * limit },
+        { $limit: limit },
+      ])
+      .toArray();
+
+    res.send({ items, total, page, totalPages: Math.max(Math.ceil(total / limit), 1) });
+  } catch (error) {
+    res.status(500).send({ message: "Failed to load menu items" });
+  }
+});
+
+// GET /menu-items/featured -> approved items, premium vendors first
+app.get("/menu-items/featured", async (req, res) => {
+  try {
+    const limit = Math.min(Math.max(parseInt(req.query.limit) || 8, 6), 12);
+    const items = await menuItemsCollection
+      .aggregate([
+        { $match: { status: "approved", isAvailable: true } },
+        ...vendorLookupStages(),
+        { $sort: { "vendor.isPremium": -1, createdAt: -1 } },
+        { $limit: limit },
+      ])
+      .toArray();
+    res.send(items);
+  } catch (error) {
+    res.status(500).send({ message: "Failed to load featured items" });
+  }
+});
+
+// GET /locations -> distinct locations of approved items (for the filter dropdown)
+app.get("/locations", async (req, res) => {
+  try {
+    const locations = await menuItemsCollection.distinct("location", {
+      status: "approved",
+      isAvailable: true,
+    });
+    res.send(locations.filter(Boolean).sort());
+  } catch (error) {
+    res.status(500).send({ message: "Failed to load locations" });
+  }
+});
+
+// GET /menu-items/:id -> item details (private: requires login)
+app.get("/menu-items/:id", verifyToken, async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!isValidId(id)) {
+      return res.status(400).send({ message: "Invalid item id" });
+    }
+
+    const [item] = await menuItemsCollection
+      .aggregate([{ $match: { _id: new ObjectId(id) } }, ...vendorLookupStages()])
+      .toArray();
+    if (!item) {
+      return res.status(404).send({ message: "Item not found" });
+    }
+
+    // Unapproved / unavailable items are only visible to their vendor or an admin
+    const isOwner = item.vendorId.equals(req.user._id);
+    const isAdmin = req.user.role === "admin";
+    const isPublic = item.status === "approved" && item.isAvailable;
+    if (!isPublic && !isOwner && !isAdmin) {
+      return res.status(404).send({ message: "Item not found" });
+    }
+
+    res.send(item);
+  } catch (error) {
+    res.status(500).send({ message: "Failed to load item" });
+  }
 });
 
 // ---------- Start Server ----------
