@@ -355,6 +355,81 @@ app.get("/menu-items/:id", verifyToken, async (req, res) => {
   }
 });
 
+// ---------- Profile APIs (any logged-in user) ----------
+// Never send internal Stripe ids to the browser
+const publicUser = (user) => {
+  const { stripeCustomerId, stripeSubscriptionId, ...rest } = user;
+  return { ...rest, effectivePlan: getEffectivePlan(user) };
+};
+
+// GET /me -> the current user straight from the database
+app.get("/me", verifyToken, async (req, res) => {
+  res.send(publicUser(req.user));
+});
+
+// PATCH /me -> only these fields can be changed by the user
+app.patch("/me", verifyToken, async (req, res) => {
+  try {
+    const body = req.body || {};
+
+    // These are controlled by the system / admin, never by the user
+    const forbidden = ["role", "subscriptionPlan", "subscriptionExpiresAt", "isBlocked", "email", "_id"];
+    const sentForbidden = forbidden.filter((field) => body[field] !== undefined);
+    if (sentForbidden.length) {
+      return res.status(400).send({ message: `You cannot change: ${sentForbidden.join(", ")}` });
+    }
+
+    const updates = {};
+    if (body.name !== undefined) {
+      const name = String(body.name).trim();
+      if (name.length < 2 || name.length > 60) return res.status(400).send({ message: "Name must be 2-60 characters" });
+      updates.name = name;
+    }
+    if (body.image !== undefined) {
+      const image = String(body.image).trim();
+      if (image && !/^https?:\/\//.test(image)) return res.status(400).send({ message: "Invalid image URL" });
+      updates.image = image;
+    }
+    if (body.businessName !== undefined) {
+      if (req.user.role !== "vendor") {
+        return res.status(400).send({ message: "Only vendors have a business name" });
+      }
+      updates.businessName = String(body.businessName).trim().slice(0, 80);
+    }
+    if (body.phone !== undefined) {
+      const phone = String(body.phone).trim();
+      if (phone && !/^[+\d][\d\s-]{5,19}$/.test(phone)) {
+        return res.status(400).send({ message: "Please enter a valid phone number" });
+      }
+      updates.phone = phone;
+    }
+    if (body.address !== undefined) {
+      updates.address = String(body.address).trim().slice(0, 200);
+    }
+
+    if (Object.keys(updates).length === 0) {
+      return res.status(400).send({ message: "Nothing to update" });
+    }
+
+    updates.updatedAt = new Date();
+    await usersCollection.updateOne({ _id: req.user._id }, { $set: updates });
+
+    // Keep the vendor snapshot on menu items in sync
+    if (req.user.role === "vendor" && (updates.name || updates.businessName !== undefined || updates.image !== undefined)) {
+      const snapshot = {};
+      if (updates.name) snapshot["vendor.name"] = updates.name;
+      if (updates.businessName !== undefined) snapshot["vendor.businessName"] = updates.businessName;
+      if (updates.image !== undefined) snapshot["vendor.image"] = updates.image;
+      await menuItemsCollection.updateMany({ vendorId: req.user._id }, { $set: snapshot });
+    }
+
+    const user = await usersCollection.findOne({ _id: req.user._id });
+    res.send({ message: "Profile updated", user: publicUser(user) });
+  } catch (error) {
+    res.status(500).send({ message: "Failed to update profile" });
+  }
+});
+
 // ---------- Vendor Menu Item APIs ----------
 const FREE_PLAN_LIMIT = 3;
 
