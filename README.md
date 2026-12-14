@@ -165,6 +165,7 @@ Request
 | GET | `/vendor/orders` | 🧑‍🍳 | Orders for my items (with customer info) |
 | PATCH | `/vendor/orders/:id` | 🧑‍🍳 | `{ status: "accepted" \| "rejected" }`, only while pending |
 | POST | `/vendor/subscription/checkout` | 🧑‍🍳 | Create Stripe Checkout session (`mode: subscription`) → `{ url }` |
+| POST | `/vendor/subscription/sync` | 🧑‍🍳 | Re-check paid Stripe checkouts and activate Premium if the webhook was missed |
 | POST | `/vendor/subscription/cancel` | 🧑‍🍳 | Cancel at period end |
 | GET | `/customer/stats` | 🛒 | Customer dashboard numbers + chart data |
 | POST | `/orders` | 🛒 | Place an order |

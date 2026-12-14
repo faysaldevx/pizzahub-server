@@ -1048,6 +1048,39 @@ app.post("/vendor/subscription/checkout", verifyToken, verifyVendor, async (req,
 });
 
 // POST /vendor/subscription/cancel -> cancel my subscription at the end of the paid period
+// "I paid but I'm still Free": find this vendor's paid checkouts in Stripe
+// and activate any that were missed (e.g. the webhook was not configured)
+app.post("/vendor/subscription/sync", verifyToken, verifyVendor, async (req, res) => {
+  try {
+    if (!stripe) return res.status(503).send({ message: "Payments are not configured yet" });
+
+    const vendorId = String(req.user._id);
+    const sessions = await stripe.checkout.sessions.list({
+      limit: 100,
+      created: { gte: Math.floor(Date.now() / 1000) - 35 * 24 * 60 * 60 }, // last 35 days
+    });
+    const paid = sessions.data.filter(
+      (s) =>
+        (s.metadata?.vendorId || s.client_reference_id) === vendorId &&
+        s.mode === "subscription" &&
+        s.status === "complete" &&
+        s.payment_status === "paid"
+    );
+    for (const session of paid) await handleCheckoutCompleted(session);
+
+    const user = await usersCollection.findOne({ _id: req.user._id });
+    const plan = getEffectivePlan(user);
+    res.send({
+      plan,
+      subscriptionExpiresAt: user.subscriptionExpiresAt || null,
+      message: plan === "premium" ? "Premium is active 🎉" : "No completed payment found yet",
+    });
+  } catch (error) {
+    console.error("Subscription sync error:", error.message);
+    res.status(500).send({ message: "Could not check your payment. Please try again." });
+  }
+});
+
 app.post("/vendor/subscription/cancel", verifyToken, verifyVendor, async (req, res) => {
   try {
     if (!stripe) return res.status(503).send({ message: "Payments are not configured yet" });
@@ -1078,13 +1111,21 @@ app.get("/payment/session/:sessionId", verifyToken, async (req, res) => {
       return res.status(403).send({ message: "This payment does not belong to you" });
     }
 
+    // Stripe confirms the payment directly, so Premium turns on even if the
+    // webhook is late or not set up. Same idempotent code as the webhook.
+    let user = req.user;
+    if (session.status === "complete" && session.payment_status === "paid") {
+      await handleCheckoutCompleted(session);
+      user = await usersCollection.findOne({ _id: req.user._id });
+    }
+
     res.send({
       status: session.status,
       paymentStatus: session.payment_status,
       amount: (session.amount_total || 0) / 100,
       currency: session.currency,
-      plan: getEffectivePlan(req.user), // becomes "premium" only after the webhook runs
-      subscriptionExpiresAt: req.user.subscriptionExpiresAt || null,
+      plan: getEffectivePlan(user),
+      subscriptionExpiresAt: user.subscriptionExpiresAt || null,
     });
   } catch (error) {
     res.status(404).send({ message: "Payment session not found" });
@@ -1260,6 +1301,8 @@ const handleCheckoutCompleted = async (session) => {
   const subscriptionId =
     typeof session.subscription === "string" ? session.subscription : session.subscription?.id;
   const subscription = await stripe.subscriptions.retrieve(subscriptionId);
+  // A cancelled subscription must never turn Premium back on
+  if (!["active", "trialing"].includes(subscription.status)) return;
   const expiresAt = getPeriodEnd(subscription);
 
   try {
