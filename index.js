@@ -757,6 +757,75 @@ app.patch("/admin/users/:id/block", verifyToken, verifyAdmin, async (req, res) =
   }
 });
 
+// ---------- Admin: Menu Item Moderation APIs ----------
+const ITEM_STATUSES = ["pending", "approved", "rejected", "inactive"];
+
+// GET /admin/menu-items?search=&status=&category=
+app.get("/admin/menu-items", verifyToken, verifyAdmin, async (req, res) => {
+  try {
+    const { search = "", status = "", category = "" } = req.query;
+    const query = {};
+    if (search.trim()) query.itemName = { $regex: escapeRegex(search.trim()), $options: "i" };
+    if (ITEM_STATUSES.includes(status)) query.status = status;
+    if (CATEGORIES.includes(category)) query.category = category;
+
+    const items = await menuItemsCollection
+      .aggregate([{ $match: query }, ...vendorLookupStages(), { $sort: { createdAt: -1 } }])
+      .toArray();
+    res.send(items);
+  } catch (error) {
+    res.status(500).send({ message: "Failed to load menu items" });
+  }
+});
+
+// PATCH /admin/menu-items/:id/status -> approve / reject / inactive / pending
+app.patch("/admin/menu-items/:id/status", verifyToken, verifyAdmin, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { status } = req.body || {};
+    if (!isValidId(id)) return res.status(400).send({ message: "Invalid item id" });
+    if (!ITEM_STATUSES.includes(status)) {
+      return res.status(400).send({ message: "Invalid status" });
+    }
+
+    const result = await menuItemsCollection.updateOne(
+      { _id: new ObjectId(id) },
+      { $set: { status, updatedAt: new Date() } }
+    );
+    if (result.matchedCount === 0) return res.status(404).send({ message: "Item not found" });
+    res.send({ message: `Item marked as ${status}` });
+  } catch (error) {
+    res.status(500).send({ message: "Failed to update item status" });
+  }
+});
+
+// DELETE /admin/menu-items/:id
+app.delete("/admin/menu-items/:id", verifyToken, verifyAdmin, async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!isValidId(id)) return res.status(400).send({ message: "Invalid item id" });
+
+    const result = await menuItemsCollection.deleteOne({ _id: new ObjectId(id) });
+    if (result.deletedCount === 0) return res.status(404).send({ message: "Item not found" });
+    res.send({ message: "Item deleted" });
+  } catch (error) {
+    res.status(500).send({ message: "Failed to delete item" });
+  }
+});
+
+// ---------- Admin: Transactions API (READ-ONLY) ----------
+// There is intentionally NO route to edit or delete a transaction.
+app.get("/admin/transactions", verifyToken, verifyAdmin, async (req, res) => {
+  try {
+    const transactions = await transactionsCollection
+      .aggregate([{ $sort: { createdAt: -1 } }, ...userLookupStages("vendorId", "vendor")])
+      .toArray();
+    res.send(transactions);
+  } catch (error) {
+    res.status(500).send({ message: "Failed to load transactions" });
+  }
+});
+
 // ---------- Start Server ----------
 // On Vercel the app is exported as a serverless function, so we only listen locally
 if (process.env.NODE_ENV !== "production") {
